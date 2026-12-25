@@ -1,0 +1,27 @@
+{
+  "name": "tomato-live",
+  "version": "1.0.0",
+  "description": "Tomato Live food dispatch backend: orders, payments, rider dispatch, tracking and support.",
+  "main": "src/server.js",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "worker": "node src/worker.js",
+    "migrate": "node -e \"require('./src/common/db').migrate().then(()=>process.exit(0)).catch(e=>{console.error(e);process.exit(1)})\"",
+    "test": "node --test --test-concurrency=1 tests/*.test.js",
+    "test:load": "RUN_LOAD=1 node --test --test-concurrency=1 tests/load.test.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "bullmq": "^5.4.0",
+    "cors": "^2.8.5",
+    "express": "^4.19.2",
+    "ioredis": "^5.3.2",
+    "jsonwebtoken": "^9.0.2",
+    "pg": "^8.11.3",
+    "swagger-ui-express": "^5.0.1"
+  }
+}
