@@ -5,7 +5,15 @@ const path = require('path');
 const { Pool } = require('pg');
 const config = require('./config');
 
-const pool = new Pool({ connectionString: config.databaseUrl, max: 20 });
+// Supabase's free Session pooler caps a project at 15 clients
+// (Supavisor `pool_size: 15`) and answers (EMAXCONNSESSION) on the 16th
+// concurrent connection. A pool of 20 can therefore 500 under a burst,
+// so stay below the pooler ceiling: 10 leaves room for migrations, the
+// worker, and a second connection from psql while the app is running.
+const pool = new Pool({
+  connectionString: config.databaseUrl,
+  max: Number(process.env.DB_POOL_MAX || 10),
+});
 
 pool.on('error', (err) => console.error('Unexpected idle Postgres client error:', err.message));
 

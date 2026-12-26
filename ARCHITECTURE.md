@@ -5,6 +5,93 @@ prepare them, riders deliver them. One Node/Express app, PostgreSQL for
 truth, Redis (GEO + sorted sets) for live rider positions, BullMQ for
 background dispatch work, JWT for auth. Plain JavaScript, no build step.
 
+## System diagram
+
+```mermaid
+flowchart TB
+  subgraph clients[Clients]
+    C[customer / restaurant / rider apps]
+    S[Swagger UI /docs]
+    K[cron-job.org]
+  end
+
+  subgraph app[Render free Web Service · Node 20 · single process]
+    E[Express app<br/>JWT auth · ownership checks]
+    W[BullMQ dispatch worker<br/>in-process, DISABLE_WORKER unset]
+    T[SSE /track<br/>1 s snapshots + ETA]
+  end
+
+  subgraph data[Data plane]
+    P[(Supabase Postgres<br/>users · orders · rider_offers · payment_events<br/>Session pooler, IPv4, 15 clients)]
+    R[(Render Key Value<br/>riders:geo · riders:last_seen · dispatch queue<br/>noeviction, in-memory)]
+  end
+
+  subgraph external[External]
+    PSP[payment provider<br/>HMAC-signed webhooks]
+    LLM[Groq / OpenAI-compatible<br/>chat completions + tools]
+  end
+
+  C -->|HTTPS + Bearer| E
+  S --> E
+  K -->|GET /health every 5 min| E
+  K -->|POST /api/eval/actors {} every 6 h| E
+  E -->|SQL| P
+  E -->|GEOADD · GEOSEARCH · ZADD| R
+  E -->|enqueue dispatch-order / expire-offer| R
+  W -->|consume jobs| R
+  W -->|SELECT ... FOR UPDATE · conditional UPDATE| P
+  E --> T
+  T -->|read rider position| R
+  T -->|read order| P
+  PSP -->|POST /api/payments/webhook<br/>X-Signature HMAC over raw body| E
+  E -->|tool-calling loop, read-only order tools| LLM
+```
+
+The important shape: **HTTP requests never match riders**. A request only
+writes the status change and enqueues a job; the worker (same process on
+this deployment) does the GEO lookup and offer creation, so a slow
+matching pass can never hold an order-creation request open.
+
+## Data model
+
+```
+users ──────────────┐ one table for all four roles; `role` + `capacity` do the work
+  id (uuid pk)      │ email unique, password_hash (bcrypt), lat/lng, last_seen_at
+  role              │ customer | restaurant | rider | admin
+  capacity          │ riders: max concurrent orders (default 2)
+
+orders ─────────────┤ truth. Money in NUMERIC(12,2); items as JSONB
+  id (uuid pk)      │ customer_id → users, restaurant_id → users, rider_id → users (nullable)
+  status            │ PLACED | ACCEPTED | READY | PICKED_UP | DELIVERED | CANCELLED
+  payment_status    │ unpaid | paid | refunded  (+ paid_at, payment_event_id)
+  timestamps        │ accepted_at · ready_at · picked_up_at · delivered_at · cancelled_at
+  idempotency_key   │ UNIQUE (customer_id, idempotency_key) WHERE key IS NOT NULL
+
+rider_offers ───────┤ the dispatch ledger; UNIQUE (order_id) WHERE status='pending'
+  order_id          │ → orders ON DELETE CASCADE
+  rider_id          │ → users ON DELETE CASCADE
+  status            │ pending | accepted | expired | declined | cancelled
+  expires_at        │ now() + OFFER_TTL_SECONDS
+
+payment_events ─────┤ id (TEXT pk) = provider event id: the exactly-once guard
+  order_id (null ok)│ type, amount, received_at
+```
+
+| Relation | Cardinality | Rule |
+|----------|-------------|------|
+| user (customer) → order | 1 : N | customers only ever read their own orders |
+| user (restaurant) → order | 1 : N | only the owning restaurant may ACCEPT (after payment) and READY |
+| user (rider) → order | 1 : N | only the assigned rider may PICK_UP / DELIVER |
+| order → rider_offer | 1 : N (≤1 `pending`) | partial unique index makes double-offering impossible |
+| order → payment_event | 1 : N | event ids are unique forever, so replays are no-ops |
+
+Redis holds no source of truth: `riders:geo` (GEO set of rider ids),
+`riders:last_seen` (ZSET scored by unix seconds) and the BullMQ `dispatch`
+queue are all rebuildable — riders re-appear on their next location ping
+and the worker's scan re-offers READY orders. Postgres is the only
+durable state, which is why the free in-memory Key Value plan is
+acceptable here.
+
 ## Layout
 
 ```
@@ -188,3 +275,63 @@ restaurants and customers around a `near` point with signed tokens, so
 load/eval harnesses can set up a city in one call. Riders start online
 in Redis GEO at that point (tiny per-rider offset) so dispatch works
 immediately. Never enable it in production.
+
+## Trade-offs and limits
+
+Design choices, and what each one costs:
+
+1. **Postgres for truth, Redis as a cache.** Every ownership and status
+   decision is a SQL transaction with row locks, so a Redis flush can
+   lose liveness data but never corrupt an order. Cost: the GEO lookup
+   and the queue are not durable on a free in-memory Key Value plan, and
+   rider positions must be re-established after a restart.
+2. **Matching outside the request path.** HTTP handlers only enqueue;
+   BullMQ does the radius search and offer creation. Cost: dispatch is
+   eventually consistent (a beat behind), and running the worker
+   in-process means one process group — it does not scale horizontally
+   without moving the worker out (`npm run worker` / the compose
+   `worker` service).
+3. **One pending offer per order, walked nearest-first.** Simple to
+   reason about and fair to riders; a partial unique index enforces it.
+   Cost: dispatch latency grows with fleet size when the nearest riders
+   are busy or silent (each offer costs a full TTL, default 30 s).
+4. **Accept inside one transaction with conditional updates.** This is
+   what makes "at most one winner, never over capacity" true under
+   concurrency. Cost: lock ordering has to be respected everywhere
+   (order → rider → offer), so new code paths must follow it or risk
+   deadlocks.
+5. **Online computed on read, not a sweeper.** A rider silent for 60 s
+   simply stops being a candidate. Cost: no offline notification, and a
+   rider whose last ping is stale looks offline even if the app is open.
+6. **Verify-then-process webhooks, event id as the exactly-once key.**
+   Signature, timestamp tolerance and amount equality are checked before
+   any write, and the event row is inserted in the same transaction as
+   the status change, so a replay is acknowledged without re-applying.
+   Cost: the provider must resend on 5xx/422 — a corrected retry with the
+   same event id still succeeds, but a *different* id for the same payment
+   would be treated as a second payment attempt.
+7. **Deterministic fallback for the support assistant.** If the LLM is
+   missing, rate-limited or errors, the same read-only tools produce a
+   grounded answer. Cost: two code paths for one answer, and answer
+   phrasing changes depending on quota; the successful path is also
+   quieter in the logs than the failure path (only failures are logged —
+   `support-hardening.patch` fixes that).
+8. **Tool schemas are strict-string.** `order_id` is `{type: "string"}`,
+   which some providers validate hard enough to reject a model that emits
+   `null` (Groq's `openai/gpt-oss-120b` does exactly that: `400
+   tool_use_failed`). Cost: model choice is constrained by schema
+   strictness, not just quality — this deployment uses
+   `openai/gpt-oss-20b`.
+9. **Single JWT secret, 7-day tokens, no refresh or revocation.** Cheap
+   and stateless. Cost: no logout-everywhere, no key rotation without
+   invalidating every session.
+10. **Eval hooks gated by one env var.** Great for harnesses, dangerous
+    if left on in public: anyone can mint actors. This deployment leaves
+    them on deliberately and says so in the README.
+11. **Free-tier operational shape.** Supabase pauses idle projects,
+    Render free services sleep after ~15 min and have 750
+    instance-hours/month, Key Value has 25 MB with `noeviction`, and the
+    Session pooler caps at 15 clients while the app's pool is 20
+    (`db-pool.patch` lowers it). Cost: the deployment is honest about
+    being an evaluation environment, not an SLA — the liveness crons are
+    part of the architecture, not an afterthought.

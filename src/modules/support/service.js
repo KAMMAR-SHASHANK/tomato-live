@@ -367,6 +367,16 @@ async function runLlmLoop(user, question, requestedOrderId) {
     if (!toolCalls.length) {
       const content = typeof message.content === 'string' ? message.content.trim() : '';
       if (!content) throw new Error('LLM returned an empty answer');
+      // Log successful model calls too. Without this line the only
+      // evidence that the model was really called is the response body,
+      // and a silent success is indistinguishable from the fallback in
+      // the server logs. Never log the prompt, the answer or the key.
+      const usage = payload.usage || {};
+      console.log(
+        `Support LLM answered: model=${config.openaiModel} rounds=${round + 1} `
+        + `tools=${usedTools.join(',') || 'none'} `
+        + `prompt_tokens=${usage.prompt_tokens ?? 'n/a'} completion_tokens=${usage.completion_tokens ?? 'n/a'}`
+      );
       return { content, usedTools, toolResults };
     }
 
